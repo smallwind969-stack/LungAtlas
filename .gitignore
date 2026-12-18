@@ -1,0 +1,22 @@
+# Public sources only. Explicitly review any changes to these paths.
+*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/requirements-dev.txt
+!/tests/
+!/tests/test_*.py
+!/lungatlas/
+!/lungatlas/*.py
+!/skills/
+!/skills/*/
+!/skills/*/SKILL.md
+!/docs/
+!/docs/*.md
+!/docs/consult.png
+__pycache__/
+.venv/
+.env*
+*.local.*
+*secrets*
+*credentials*
