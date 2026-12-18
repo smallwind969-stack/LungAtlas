@@ -30,6 +30,70 @@ def period(query, cutoff):
     return "", ""
 
 
+FOLLOWUP = re.compile("那次|当时|当天|同日|那天")
+CONFIRM = "请确认要查看的记录。"
+
+
+def record_kind(q):
+    kind = ""
+    if re.search("病理|术式|手术|取材|切除|穿刺|标本", q):
+        kind = "path"
+    elif any(s in q for s in ["血压","体征",*VITALS]):
+        kind = "vital"
+    elif re.search("CT|左右肺|左肺|右肺|结节|实性|磨玻璃|长径|胸部|影像", q, re.I):
+        kind = "ct"
+    elif re.search("门诊|复诊|就诊|主诉|症状|不适", q):
+        kind = "note"
+    return kind
+
+
+def _visit_id(r):
+    value = r.get("visit")
+    identifier = value.strip() if isinstance(value, str) else ""
+    if identifier.casefold() in {"unknown", "n/a", "null", "none", "-", "未知", "未登记", "无"}:
+        return ""
+    return identifier
+
+
+def visit_plan(p, q, allowed, previous):
+    """Return (decision, keys) from an explicitly authorized set, never text.
+
+    A matching visit beats a matching day. Day-only joins always require a
+    decision by the user. An empty permission set grants no records.
+    """
+    denied = ("blocked", ())
+    if not FOLLOWUP.search(q) or not previous or not allowed:
+        return denied
+    if any(pid != p["patient_id"] for pid in re.findall(r"SYN-\d{3}", q.upper())):
+        return denied
+    if re.search("治疗方案|怎么治疗|开药|建议|怎么办|是否需要|良恶性判断|要不要|原片|原图|影像图|看图|DICOM", q, re.I):
+        return denied
+    kind = record_kind(q)
+    rows = [r for r in p["records"] if r["key"] in allowed]
+    index = {r["key"]: r for r in rows}
+    if not kind or "bio" in index or len(index) != len(rows) or previous not in index:
+        return denied
+    anchor = index[previous]
+    visit = _visit_id(anchor)
+    try:
+        day = date.fromisoformat(anchor.get("day") or "").isoformat()
+    except (TypeError, ValueError):
+        day = ""
+    rows = [r for r in rows if r["kind"] == kind]
+    if re.search(r"20\d\d", q):
+        try:
+            lo, hi = period(q, p.get("last", ""))
+        except ValueError:
+            return denied
+        rows = [r for r in rows if lo <= (r.get("day") or "") <= hi]
+    exact = tuple(r["key"] for r in rows if visit and _visit_id(r) == visit)
+    if exact:
+        return ("direct" if len(exact) == 1 else "clarify"), exact
+    uncertain = tuple(r["key"] for r in rows if day and r.get("day") == day
+                      and not (visit and _visit_id(r)))
+    return ("clarify", uncertain) if uncertain else denied
+
+
 def facts(p, q, scope, previous=""):
     """Locate evidence in one authorized chart. Records must be newest first."""
     pid = p["patient_id"]
@@ -42,28 +106,21 @@ def facts(p, q, scope, previous=""):
         return {}, "这份合成档案只有 CT 报告，未绑定患者原片。"
     if re.search("治疗方案|怎么治疗|开药|建议|怎么办|是否需要|良恶性判断|要不要", q):
         return {}, "这里只能核对已记录的信息，无法据此给出诊疗建议。"
+    if FOLLOWUP.search(q):
+        # Here [] has always meant no UI filter within a pre-authorized chart.
+        # For authorization use visit_plan with explicit allowed document keys.
+        status, keys = visit_plan(p, q, ids or {r["key"] for r in p["records"]}, previous)
+        if status != "direct":
+            return {}, CONFIRM if status == "clarify" else "没有可关联的前次引用。"
+        ids = set(keys)
     basic = f'{p["name"]}，{p["sex"]}，末诊时 {p["age"]} 岁。{p["occupation"]}。既往史：{p["medical_history"]}。{p["allergies"]}。{p["smoking_status"]}。'
     if ids == {"bio"} or (not ids and re.search("病史|过敏|吸烟|既往|年龄|职业|多少岁", q)):
         return {"bio":basic}, "直接"
     docs = [r for r in p["records"] if not ids or r["key"] in ids]
-    if not ids and re.search("那次|当时|当天|同日|那天", q):
-        hit = next((r for r in docs if r["key"] == previous), None)
-        if not hit:
-            return {}, "没有可关联的前次引用。"
-        docs = [r for r in docs if r["day"] == hit["day"] or
-                (hit["visit"] and r["visit"] == hit["visit"])]
     if re.search(r"20\d\d",q):
         lo,hi = period(q, p["last"])
         docs = [r for r in docs if lo <= r["day"] <= hi]
-    kind = ""
-    if re.search("病理|术式|手术|取材|切除|穿刺|标本", q):
-        kind = "path"
-    elif re.search("门诊|复诊|就诊|主诉|症状|不适", q):
-        kind = "note"
-    elif any(s in q for s in ["血压","体征",*VITALS]):
-        kind = "vital"
-    elif re.search("CT|左右肺|左肺|右肺|结节|实性|磨玻璃|长径|胸部|影像", q, re.I):
-        kind = "ct"
+    kind = record_kind(q)
     if kind:
         docs = [r for r in docs if r["kind"] == kind]
     if "首次" in q or "第一次" in q or "何时" in q or "什么时候" in q:
